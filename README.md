@@ -77,6 +77,7 @@ These use nightly or custom backend stacks. Their rebuild policy is noted below.
 | `radiance-rocm-10.1` | Radiance + ROCm 10.1 | Native Qwen4 IQ8R-RTN with bundled DFlash2 on 128 GB gfx1151; manual stable-release build. |
 | `rocm-10.0-maya` | Maya + ROCm 10.0 (Experimental) | GLM-5.3-Flash Maya-S24 with MTP and DeepSeek-V4.1-Flash-1017 Maya-S with DSpark on 128 GB Strix Halo. Tracks the latest stable Maya release, checked every four hours. |
 | `rocm-10.0-gufo` | Gufo + ROCm 10.0 (Experimental) | Builds [Gufo upstream main](https://github.com/gufo-org/gufo/tree/main), including the merged [benchmark API changes](https://github.com/gufo-org/gufo/pull/286) and [opt-in server progress logging](https://github.com/gufo-org/gufo/pull/289). The previous fork image was validated on Qwen3.8 Flash Next UD-Q4_K_XL with shared-Q8 MTP, DeepSeek V4 Flash 0731 mixed IQ2/Q2/Q8 with DSpark, and Qwen3.8 27B UD-Q4_K_XL. Automatically rebuilt when upstream main changes; checked every four hours. Manual builds use workflow argument `rocm-10.0-gufo`. |
+| `rocm-7.14.1-talus` | Talus + ROCm 7.14.1 (Experimental) | Builds the `strix` branch of [`aiordanescu/talus-public`](https://github.com/aiordanescu/talus-public/tree/strix), a community fork of Talus, for Qwen4-35B-A3B and Qwen3.8-Flash-Next with MTP and suffix drafting, looped (recurrent-depth) adapters and vision. Automatically rebuilt when the fork's `strix` branch moves; checked every four hours. See [the Talus section](#talus-rocm-7141-toolbox). |
 | `rocm-10.0-engramhalo` | ROCm 10.0 (Experimental) | ROCm 10.0 port of [`Aristo94/EngramHalo.cpp:strix-halo-qwen4exp`](https://github.com/Aristo94/EngramHalo.cpp/tree/strix-halo-qwen4exp), tuned for Qwen3.8-Flash-Next on Strix Halo with sparse QSA gather, SSD-backed engram loading, and a standalone MTP sidecar. The fork's published validation uses ROCm 7.14; this ROCm 10.0 image is experimental and manual-build only. Read the [required configuration and limitations](https://github.com/Aristo94/EngramHalo.cpp/blob/strix-halo-qwen4exp/docs/strix-halo/README.md) before use. |
 | `rocm-10.0-strix-llama` | ROCm 10.0 (Experimental) | Builds [`halo-box/strix-llama.cpp:master`](https://github.com/halo-box/strix-llama.cpp) against a **retained-PM4 ROCr + HIP** runtime compiled from [`pwilkin/rocm-systems:ilintar-experiments`](https://github.com/pwilkin/rocm-systems/tree/ilintar-experiments). Measured on Qwen3.8-Flash-Next Q4_K_XL with Unsloth's shared Q8 MTP head: 1207 t/s prompt processing (`pp2048`, depth 0), 1055 t/s at depth 32k, 43.9 t/s decode. Automatically rebuilt by the `poll-strix-llama` workflow when the fork's `master` moves. It compiles the ROCm runtime, so it takes a few minutes more than other toolboxes to build. See [local build steps, the measured launch flags, and the bisection switches](docs/building.md#retained-pm4-strix-halo-build-rocm-100-strix-llama). |
 | `vulkan-radv-performance` | Vulkan (Mesa RADV, Fedora 44) | Experimental build tracking [`Nathanw1014/llama.cpp:strix-halo-vulkan`](https://github.com/Nathanw1014/llama.cpp/tree/strix-halo-vulkan), with Strix Halo-focused flash-attention, KV-cache, lightning-indexer, and matrix/MoE performance work. Manual build only. |
@@ -166,6 +167,26 @@ To qualify the NPU changes against an existing Gufo runtime, pass its immutable 
 The build verifies the revision before shipping the designs.
 Omit `GUFO_RUNTIME` for a full source build.
 
+
+### Talus ROCm 7.14.1 toolbox
+
+[`toolboxes/Dockerfile.rocm-7.14.1-talus`](toolboxes/Dockerfile.rocm-7.14.1-talus) builds [Talus](https://github.com/aiordanescu/talus-public/tree/strix) from the `strix` branch of a community fork, which adds Qwen4-35B-A3B, looped (recurrent-depth) adapters and image input to Talus's Qwen3.8-Flash-Next engine. It is experimental and tracks that fork, not upstream Talus. The recipe is the fork's tested one: AMD's TheRock 7.14.1 gfx1151 tarball pinned by SHA-256, one kernel library per model shape, the Rust server and the CPU vision encoder. The `poll-talus` workflow checks the branch every four hours and rebuilds when its commit differs from the published image revision. Each build uses an exact commit, records it in `/opt/talus/toolbox-provenance.json`, and checks CLI startup and library resolution before publication. Manual builds use the **Build & Publish Talus** workflow, with an optional exact `talus_commit`.
+
+`talus-serve` writes the run config from environment variables and starts the server: `MODEL=qwen4` or `MODEL=flash-next`, `LOOP_PASSES` and `LOOP_ADAPTER` for a loop adapter, `SPEC`, `VISION`, `MAX_CONTEXT` and more ([full list](https://github.com/aiordanescu/talus-public/blob/strix/deploy/strix-halo/entrypoint.sh)). Talus reads its own prepared files: for Qwen4, mount a directory with `talus/` (unfused GGUF, pack, MTP runtime, expert profile) and `mmproj-BF16.gguf` at `/models`. The preparation steps are in the fork's [Qwen4-35B-A3B guide](https://github.com/aiordanescu/talus-public/blob/strix/docs/QWEN4_35B_A3B.md) and [image guide](https://github.com/aiordanescu/talus-public/blob/strix/deploy/strix-halo/README.md); the preparation tools are not in this image.
+
+```sh
+podman pull docker.io/kyuz0/amd-strix-halo-toolboxes:rocm-7.14.1-talus
+podman run --rm -it --name talus-server --security-opt label=disable \
+  --device /dev/kfd --device /dev/dri --group-add keep-groups --ipc=host --ulimit memlock=-1:-1 \
+  -p 127.0.0.1:8081:8081 \
+  -v /absolute/path/to/qwen4-35b-a3b:/models:ro \
+  -e MODEL=qwen4 \
+  docker.io/kyuz0/amd-strix-halo-toolboxes:rocm-7.14.1-talus talus-serve
+```
+
+The OpenAI-compatible API listens at `http://127.0.0.1:8081/v1`. Add `-e VISION=off` for text only, and `-e SPEC=off` for ordinary decoding. For the looped model, mount the [looped Qwen adapter](https://github.com/jasontitus/loopedqwen-next#3-amd-gpu-strix-halo-or-radeon-rx-6000--7000--9000-community-ports) with `-v /absolute/path/to/adapter:/adapter:ro -e LOOP_PASSES=3 -e LOOP_ADAPTER=/adapter/ckpt_best_alesha_v3.safetensors`. Without an API key, the server accepts only IP-address or `localhost` Host headers.
+
+Measured on a 128 GB Ryzen AI Max+ 395 with Qwen4-35B-A3B UD-IQ4_XS: 97.3 tok/s on code and 73.0 tok/s on prose stock, and 54.5 / 42.8 tok/s with the looped adapter at 3 passes.
 
 > [!IMPORTANT]
 > `rocm-10.0-engramhalo` is the exception to the usual Strix Halo `--load-mode none`
