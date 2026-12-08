@@ -1,0 +1,92 @@
+name: Build & Publish Talus
+
+on:
+  workflow_dispatch:
+    inputs:
+      talus_commit:
+        description: Exact commit on the fork's strix branch; empty resolves the current branch head.
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: toolbox-publish-rocm-7.14.1-talus
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      # Forks without these secrets build and check the image but publish nothing.
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Free build space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: Log in to Docker Hub
+        if: env.DOCKERHUB_USERNAME != ''
+        uses: docker/login-action@v4
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+      - name: Resolve exact commit
+        env:
+          REQUESTED_COMMIT: ${{ inputs.talus_commit }}
+        run: |
+          set -euo pipefail
+          COMMIT="$REQUESTED_COMMIT"
+          if [[ -z "$COMMIT" ]]; then
+            COMMIT=$(git ls-remote https://github.com/aiordanescu/talus-public.git refs/heads/strix | cut -f1)
+          fi
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid Talus commit" >&2; exit 1; }
+          echo "TALUS_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          echo "BUILD_TS=$(date -u +%Y%m%dT%H%M%S)" >> "$GITHUB_ENV"
+      - name: Build and check
+        working-directory: toolboxes
+        run: |
+          set -euo pipefail
+          docker build --build-arg "TALUS_COMMIT=$TALUS_COMMIT" -f Dockerfile.rocm-7.14.1-talus -t talus-candidate .
+          docker run --rm --network none talus-candidate cat /opt/talus/toolbox-provenance.json | tee provenance.json
+          jq -e --arg commit "$TALUS_COMMIT" '.commit == $commit' provenance.json
+          docker image inspect talus-candidate --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' | grep -Fx "$TALUS_COMMIT"
+          docker run --rm --network none talus-candidate talus-cli --version
+          docker run --rm --network none talus-candidate talus-cli --help >/dev/null
+          docker run --rm --network none talus-candidate talus-server --help >/dev/null
+          docker run --rm --network none talus-candidate bash -c 'strata-vision 2>&1 | grep -q "^usage: strata-vision"'
+          # talus-serve refuses to start without a model choice.
+          if docker run --rm --network none talus-candidate talus-serve; then exit 1; fi
+          # Every binary, kernel library and ROCm library resolves its dependencies.
+          docker run --rm --network none talus-candidate bash -c '
+            export LD_LIBRARY_PATH=/opt/rocm/lib:/opt/rocm/lib/rocm_sysdeps/lib:/opt/rocm/lib/llvm/lib
+            n=0; bad=0
+            for f in /opt/talus/bin/* /opt/talus/lib/s*/*.so $(find /opt/rocm/lib -type f -name "*.so*"); do
+              n=$((n+1)); m=$(ldd "$f" 2>&1 | grep "not found") && { bad=$((bad+1)); echo "UNRESOLVED $f:"; echo "$m"; }
+            done
+            echo "ldd: $n files, $bad with unresolved libraries"
+            test "$bad" = 0'
+          docker run --rm --network none talus-candidate bash -c 'sha256sum /opt/talus/bin/* /opt/talus/lib/s*/*.so /opt/talus/data/* /opt/talus/entrypoint.sh'
+      - name: Publish
+        if: env.DOCKERHUB_USERNAME != ''
+        run: |
+          set -euo pipefail
+          REPO=docker.io/kyuz0/amd-strix-halo-toolboxes
+          IMM="$REPO:rocm-7.14.1-talus_$BUILD_TS"
+          CHANNEL="$REPO:rocm-7.14.1-talus"
+          docker tag talus-candidate "$IMM"
+          docker push "$IMM"
+          docker tag talus-candidate "$CHANNEL"
+          docker push "$CHANNEL"
+          {
+            echo "Talus strix ($TALUS_COMMIT)"
+            echo "Published: $IMM"
+            echo 'CI checks provenance, dependencies and CLI startup. GPU qualification is recorded separately.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: talus-provenance
+          path: toolboxes/provenance.json

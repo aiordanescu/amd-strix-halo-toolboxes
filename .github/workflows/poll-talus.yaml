@@ -1,0 +1,62 @@
+name: Poll Talus & Trigger Build
+
+on:
+  schedule:
+    - cron: '50 */4 * * *'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - toolboxes/Dockerfile.rocm-7.14.1-talus
+      - .github/workflows/poll-talus.yaml
+      - .github/workflows/build-talus.yml
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: poll-talus
+  cancel-in-progress: false
+
+jobs:
+  poll-and-trigger:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install registry inspector
+        run: sudo apt-get update && sudo apt-get install -y skopeo
+
+      - name: Compare upstream with published image and trigger build
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          LATEST_SHA=$(git ls-remote https://github.com/aiordanescu/talus-public.git refs/heads/strix | cut -f1)
+          [[ "$LATEST_SHA" =~ ^[0-9a-f]{40}$ ]] || { echo "Could not resolve the Talus strix branch" >&2; exit 1; }
+          if [[ "$EVENT_NAME" != push ]]; then
+            if CONFIG=$(skopeo inspect --config docker://docker.io/kyuz0/amd-strix-halo-toolboxes:rocm-7.14.1-talus 2>registry-error.txt); then
+              PUBLISHED_SHA=$(jq -er '.config.Labels["org.opencontainers.image.revision"]' <<< "$CONFIG")
+              if [[ "$LATEST_SHA" == "$PUBLISHED_SHA" ]]; then
+                echo "Published Talus $LATEST_SHA is current."
+                exit 0
+              fi
+            elif ! grep -Eqi 'manifest unknown|name unknown|manifest.*not found' registry-error.txt; then
+              cat registry-error.txt >&2
+              exit 1
+            fi
+          fi
+          # A single publication workflow owns the Talus image channel.
+          if [[ "$EVENT_NAME" != push ]]; then
+            for STATUS in queued in_progress pending waiting requested; do
+              RUNS=$(gh api "repos/$GH_REPO/actions/workflows/build-talus.yml/runs?status=$STATUS&per_page=100")
+              if jq -e '.workflow_runs | length > 0' <<< "$RUNS" >/dev/null; then
+                echo "A Talus publication is active; next poll will retry if needed."
+                exit 0
+              fi
+            done
+          fi
+          gh workflow run build-talus.yml --repo "$GH_REPO" --ref main -f talus_commit="$LATEST_SHA"
+          echo "Dispatched Talus build for $LATEST_SHA"
